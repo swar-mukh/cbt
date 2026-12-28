@@ -70,18 +70,60 @@ namespace {
         return projects;
     }
 
+    const std::string FILE_PROTOCOL{ "file://" };
+
+    bool is_local(const SurfaceDependency& dependency) {
+        return dependency.url.starts_with(FILE_PROTOCOL);
+    }
+
+    fs::path get_local_path(const SurfaceDependency& dependency) {
+        return fs::path{ dependency.url.substr(FILE_PROTOCOL.length()) };
+    }
+
+    fs::path normalise(const fs::path& path) {
+        const fs::path normalised_path{ path.lexically_normal() };
+
+        return normalised_path.has_filename() ? normalised_path : normalised_path.parent_path();
+    }
+
+    SurfaceDependencies relocate_local_dependencies(const SurfaceDependency& parent, const SurfaceDependencies& dependencies) {
+        SurfaceDependencies relocated_dependencies;
+
+        for (SurfaceDependency dependency: dependencies) {
+            if (is_local(dependency)) {
+                const std::string error_location{ " (while resolving '" + dependency_to_string(dependency) + "' required by '" + dependency_to_string(parent) + "')" };
+
+                if (!is_local(parent)) {
+                    throw std::runtime_error("Remote dependency cannot have a local dependency" + error_location);
+                }
+
+                const fs::path parent_path{ normalise(get_local_path(parent)) };
+                const fs::path dependency_path{ normalise(parent_path / get_local_path(dependency)) };
+
+                if (dependency_path == parent_path) {
+                    throw std::runtime_error("Self-referencing dependency disallowed" + error_location);
+                }
+
+                dependency.url = FILE_PROTOCOL + dependency_path.generic_string();
+            }
+
+            relocated_dependencies.insert(dependency);
+        }
+
+        return relocated_dependencies;
+    }
+
     Project fetch(const SurfaceDependency& dependency) {
         const std::string versioned_name{ dependency_to_string(dependency) };
         const std::string dependency_path{ "dependencies/" + versioned_name };
 
-        const bool filesystem_resolution{ dependency.url.starts_with("file://") };
+        const bool filesystem_resolution{ is_local(dependency) };
 
         std::string error;
         Project project;
 
         if (filesystem_resolution) {
-            const size_t LITERAL_LENGTH_OF_FILE_PROTOCOL{ std::string("file://").length() };
-            const fs::path dependency_directory{ dependency.url.substr(LITERAL_LENGTH_OF_FILE_PROTOCOL) };
+            const fs::path dependency_directory{ get_local_path(dependency) };
 
             if (fs::is_symlink(dependency_directory)) {
                 error = "Symbolic link disallowed for local dependency resolution (while resolving '" + versioned_name + "')";
@@ -167,7 +209,11 @@ namespace {
             dependency_frequency[dependency]++;
 
             if (!is_visited) {
-                SurfaceDependencies transitive_dependencies = get_transitive_dependencies(dependency, locally_stored_dependencies);
+                const SurfaceDependencies transitive_dependencies{ relocate_local_dependencies(
+                    dependency,
+                    get_transitive_dependencies(dependency, locally_stored_dependencies)
+                )};
+
                 linearise(transitive_dependencies, dependency_frequency, locally_stored_dependencies);
             }
         }
