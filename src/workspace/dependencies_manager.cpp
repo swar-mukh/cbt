@@ -184,9 +184,33 @@ namespace {
         }
     }
 
+    bool have_same_source(const SurfaceDependency& lhs, const SurfaceDependency& rhs) {
+        if (lhs.url == rhs.url) {
+            return true;
+        }
+
+        if (!lhs.url.starts_with("file://") || !rhs.url.starts_with("file://")) {
+            return false;
+        }
+
+        const size_t LITERAL_LENGTH_OF_FILE_PROTOCOL{ std::string("file://").length() };
+        std::error_code error;
+
+        return fs::equivalent(
+            fs::path{ lhs.url.substr(LITERAL_LENGTH_OF_FILE_PROTOCOL) },
+            fs::path{ rhs.url.substr(LITERAL_LENGTH_OF_FILE_PROTOCOL) },
+            error
+        );
+    }
+
     void linearise(const SurfaceDependencies& dependencies, std::map<SurfaceDependency, int, SurfaceDependencyComparator>& dependency_frequency, const LocalDependencies& locally_stored_dependencies) {
         for (const auto& dependency: dependencies) {
-            const bool is_visited{ dependency_frequency.contains(dependency) };
+            const auto visited_dependency{ dependency_frequency.find(dependency) };
+            const bool is_visited{ visited_dependency != dependency_frequency.end() };
+
+            if (is_visited && !have_same_source(visited_dependency->first, dependency)) {
+                throw std::runtime_error("Conflicting sources '" + visited_dependency->first.url + "' and '" + dependency.url + "' found for dependency '" + dependency_to_string(dependency) + "'. Use a different alias for one of them.");
+            }
 
             dependency_frequency[dependency]++;
 
