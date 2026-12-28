@@ -62,10 +62,6 @@ namespace workspace::project_config {
                 return lhs.alias < rhs.alias;
             }
 
-            if ((!lhs.url.empty() && !rhs.url.empty()) && lhs.url != rhs.url) {
-                return lhs.url < rhs.url;
-            }
-
             return lhs.version > rhs.version;
         }
 
