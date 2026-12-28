@@ -188,6 +188,10 @@ namespace {
                 for (std::sregex_iterator match = words; match != std::sregex_iterator(); ++match) {
                     const string file = match->str();
 
+                    if (file.ends_with("/SDKSettings.json")) {
+                        continue;
+                    }
+
                     if (current_file.empty()) {
                         #if defined(_WIN32) || defined(_WIN64)
                         current_file = std::regex_replace(file, std::regex("\\\\"), "/");
