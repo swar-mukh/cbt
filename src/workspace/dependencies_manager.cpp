@@ -44,18 +44,30 @@ namespace {
         Project project;
     };
 
+    class ScopedWorkingDirectory {
+    public:
+        explicit ScopedWorkingDirectory(const fs::path& directory): original_directory(fs::current_path()) {
+            fs::current_path(directory);
+        }
+
+        ~ScopedWorkingDirectory() {
+            std::error_code error;
+            fs::current_path(original_directory, error);
+        }
+
+        ScopedWorkingDirectory(const ScopedWorkingDirectory&) = delete;
+        ScopedWorkingDirectory& operator=(const ScopedWorkingDirectory&) = delete;
+
+    private:
+        fs::path original_directory;
+    };
+
     std::optional<HostProject> HOST_PROJECT;
 
     Project get_project_information(const fs::path& dependency) {
-        fs::path current_path{ fs::current_path() };
+        const ScopedWorkingDirectory working_directory{ dependency };
 
-        fs::current_path(current_path / dependency);
-
-        Project project = convert_cfg_to_model(std::make_optional(dependency));
-
-        fs::current_path(current_path);
-
-        return project;
+        return convert_cfg_to_model(std::make_optional(dependency));
     }
 
     Projects list_all_dependencies_available_locally() {
@@ -236,15 +248,15 @@ namespace {
                 fs::path dependency_build_root{ dependency_root / "build/binaries" };
                 fs::path lifted_build_root{ project_root / "build/dependencies" / dependency.alias };
                 
-                fs::current_path(dependency_root);
+                {
+                    const ScopedWorkingDirectory working_directory{ dependency_root };
 
-                std::cout << "[DEPENDENCY] " << versioned_name << "\n\n";
+                    std::cout << "[DEPENDENCY] " << versioned_name << "\n\n";
 
-                commands::compile_project(true);
+                    commands::compile_project(true);
 
-                std::cout << "\n";
-
-                fs::current_path(project_root);
+                    std::cout << "\n";
+                }
 
                 fs::rename(dependency_build_root, lifted_build_root);
 
