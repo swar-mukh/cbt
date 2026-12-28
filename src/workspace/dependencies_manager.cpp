@@ -221,6 +221,22 @@ namespace {
         }
     }
 
+    void ensure_alias_refers_to_single_library(const std::map<SurfaceDependency, int, SurfaceDependencyComparator>& dependency_frequency) {
+        std::map<std::string, std::pair<std::string, std::string>> libraries;
+
+        for (const auto& [dependency, _]: dependency_frequency) {
+            const std::string versioned_name{ dependency_to_string(dependency) };
+            const std::string library_name{ get_project_information(fs::path("dependencies") / versioned_name).name };
+
+            const auto [entry, is_inserted]{ libraries.try_emplace(dependency.alias, library_name, versioned_name) };
+            const auto& [existing_library_name, existing_versioned_name]{ entry->second };
+
+            if (!is_inserted && existing_library_name != library_name) {
+                throw std::runtime_error("Alias '" + dependency.alias + "' refers to different libraries '" + existing_library_name + "' (as '" + existing_versioned_name + "') and '" + library_name + "' (as '" + versioned_name + "'). Use a different alias for one of them.");
+            }
+        }
+    }
+
     SurfaceDependencies resolve_versions(const std::map<SurfaceDependency, int, SurfaceDependencyComparator>& dependency_frequency) {
         std::map<std::string, SurfaceDependency> bucket;
         SurfaceDependencies resolved_dependencies;
@@ -397,6 +413,8 @@ namespace workspace::dependencies_manager {
             std::map<SurfaceDependency, int, SurfaceDependencyComparator> dependency_frequency;
 
             linearise(project.dependencies, dependency_frequency, locally_stored_dependencies);
+
+            ensure_alias_refers_to_single_library(dependency_frequency);
 
             const SurfaceDependencies resolved_dependencies{ resolve_versions(dependency_frequency) };
 
