@@ -263,10 +263,23 @@ namespace {
         return resolved_dependencies;
     }
 
-    void remove_unnecessary_dependencies(const SurfaceDependencies& resolved_dependencies, const LocalDependencies& locally_stored_dependencies) {
+    void remove_unnecessary_dependencies(const std::map<SurfaceDependency, int, SurfaceDependencyComparator>& dependency_frequency, const LocalDependencies& locally_stored_dependencies) {
         for (const auto& [identity, _]: locally_stored_dependencies) {
-            if (!resolved_dependencies.contains(identity)) {
+            if (!dependency_frequency.contains(identity)) {
                 workspace::scaffold::remove_dependency(identity.alias, identity.version);
+            }
+        }
+    }
+
+    void remove_outdated_binaries(const SurfaceDependencies& resolved_dependencies) {
+        for (const auto& dependency: resolved_dependencies) {
+            const fs::path selected_headers{ fs::path("dependencies") / dependency_to_string(dependency) / "headers" };
+            const fs::path linked_headers{ fs::path(".internals/dh_symlinks") / dependency.alias };
+
+            std::error_code error;
+
+            if (!fs::equivalent(selected_headers, linked_headers, error)) {
+                fs::remove_all(fs::path("build/dependencies") / dependency.alias);
             }
         }
     }
@@ -418,7 +431,8 @@ namespace workspace::dependencies_manager {
 
             const SurfaceDependencies resolved_dependencies{ resolve_versions(dependency_frequency) };
 
-            remove_unnecessary_dependencies(resolved_dependencies, locally_stored_dependencies);
+            remove_unnecessary_dependencies(dependency_frequency, locally_stored_dependencies);
+            remove_outdated_binaries(resolved_dependencies);
             create_header_symlinks(resolved_dependencies);
 
             const int compiled_dependencies_count{ compile_uncompiled_dependencies(resolved_dependencies) };
