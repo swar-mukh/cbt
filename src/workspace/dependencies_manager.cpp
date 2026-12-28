@@ -83,7 +83,13 @@ namespace {
             const size_t LITERAL_LENGTH_OF_FILE_PROTOCOL{ std::string("file://").length() };
             const fs::path dependency_directory{ dependency.url.substr(LITERAL_LENGTH_OF_FILE_PROTOCOL) };
 
-            if (fs::exists(dependency_directory) && fs::is_directory(dependency_directory)) {
+            if (fs::is_symlink(dependency_directory)) {
+                error = "Symbolic link disallowed for local dependency resolution (while resolving '" + versioned_name + "')";
+            } else if (!fs::exists(dependency_directory) || !fs::is_directory(dependency_directory)) {
+                error = "Could not resolve local dependency '" + versioned_name + "' from path '" + dependency_directory.string() + "'";
+            } else if (fs::equivalent(dependency_directory, fs::current_path())) {
+                error = "Self-referencing dependency disallowed (while resolving '" + versioned_name + "')";
+            } else {
                 project = get_project_information(dependency_directory);
 
                 if (project.version != dependency.version) {
@@ -96,8 +102,6 @@ namespace {
                     std::cout << "[COPY] " << dependency_directory << "\n\n";
                     fs::copy(dependency_directory, dependency_path, fs::copy_options::recursive);
                 }
-            } else {
-                error = "Could not resolve local dependency '" + versioned_name + "' from path '" + dependency_directory.string() + "'";
             }
         } else {
             const std::string downloaded_file_prefix{ ".internals/tmp/" + versioned_name };
