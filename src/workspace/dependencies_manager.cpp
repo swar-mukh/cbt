@@ -7,9 +7,12 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "workspace/project_config.hpp"
 #include "workspace/scaffold.hpp"
@@ -70,16 +73,37 @@ namespace {
         return convert_cfg_to_model(std::make_optional(dependency));
     }
 
-    Projects list_all_dependencies_available_locally() {
-        Projects projects;
+    using LocalDependencies = std::map<SurfaceDependency, Project, SurfaceDependencyComparator>;
 
-        for (const auto& project: fs::directory_iterator(fs::path("dependencies"))) {
-            if (fs::is_directory(project)) {
-                projects.insert(get_project_information(project));
+    std::optional<SurfaceDependency> get_identity_from_directory_name(const std::string& directory_name) {
+        const size_t separator_position{ directory_name.rfind('@') };
+
+        if (separator_position == std::string::npos || separator_position == 0 || separator_position == (directory_name.length() - 1)) {
+            return std::nullopt;
+        }
+
+        return SurfaceDependency{
+            .alias{ directory_name.substr(0, separator_position) },
+            .version{ directory_name.substr(separator_position + 1) }
+        };
+    }
+
+    LocalDependencies list_all_dependencies_available_locally() {
+        LocalDependencies dependencies;
+
+        for (const auto& entry: fs::directory_iterator(fs::path("dependencies"))) {
+            if (!fs::is_directory(entry)) {
+                continue;
+            }
+
+            const auto identity{ get_identity_from_directory_name(entry.path().filename().string()) };
+
+            if (identity.has_value()) {
+                dependencies.emplace(identity.value(), get_project_information(entry.path()));
             }
         }
 
-        return projects;
+        return dependencies;
     }
 
     const std::string FILE_PROTOCOL{ "file://" };
@@ -133,6 +157,10 @@ namespace {
 
         std::string error;
         Project project;
+
+        if (fs::exists(dependency_path)) {
+            fs::remove_all(dependency_path);
+        }
 
         if (filesystem_resolution) {
             const fs::path dependency_directory{ get_local_path(dependency) };
@@ -206,17 +234,41 @@ namespace {
         }
     }
 
-    SurfaceDependencies get_transitive_dependencies(const SurfaceDependency& dependency, const Projects& locally_stored_dependencies) {
-        if (const auto project = locally_stored_dependencies.find(dependency); project != locally_stored_dependencies.end()) {
-            return project->dependencies;
+    SurfaceDependencies get_transitive_dependencies(const SurfaceDependency& dependency, const LocalDependencies& locally_stored_dependencies) {
+        if (const auto entry = locally_stored_dependencies.find(dependency); entry != locally_stored_dependencies.end()) {
+            return entry->second.dependencies;
         } else {
             return fetch(dependency).dependencies;
         }
     }
 
-    void linearise(const SurfaceDependencies& dependencies, std::map<SurfaceDependency, int, SurfaceDependencyComparator>& dependency_frequency, const Projects& locally_stored_dependencies) {
+    bool have_same_source(const SurfaceDependency& lhs, const SurfaceDependency& rhs) {
+        if (lhs.url == rhs.url) {
+            return true;
+        }
+
+        if (!lhs.url.starts_with("file://") || !rhs.url.starts_with("file://")) {
+            return false;
+        }
+
+        const size_t LITERAL_LENGTH_OF_FILE_PROTOCOL{ std::string("file://").length() };
+        std::error_code error;
+
+        return fs::equivalent(
+            fs::path{ lhs.url.substr(LITERAL_LENGTH_OF_FILE_PROTOCOL) },
+            fs::path{ rhs.url.substr(LITERAL_LENGTH_OF_FILE_PROTOCOL) },
+            error
+        );
+    }
+
+    void linearise(const SurfaceDependencies& dependencies, std::map<SurfaceDependency, int, SurfaceDependencyComparator>& dependency_frequency, const LocalDependencies& locally_stored_dependencies) {
         for (const auto& dependency: dependencies) {
-            const bool is_visited{ dependency_frequency.contains(dependency) };
+            const auto visited_dependency{ dependency_frequency.find(dependency) };
+            const bool is_visited{ visited_dependency != dependency_frequency.end() };
+
+            if (is_visited && !have_same_source(visited_dependency->first, dependency)) {
+                throw std::runtime_error("Conflicting sources '" + visited_dependency->first.url + "' and '" + dependency.url + "' found for dependency '" + dependency_to_string(dependency) + "'. Use a different alias for one of them.");
+            }
 
             dependency_frequency[dependency]++;
 
@@ -227,6 +279,22 @@ namespace {
                 )};
 
                 linearise(transitive_dependencies, dependency_frequency, locally_stored_dependencies);
+            }
+        }
+    }
+
+    void ensure_alias_refers_to_single_library(const std::map<SurfaceDependency, int, SurfaceDependencyComparator>& dependency_frequency) {
+        std::map<std::string, std::pair<std::string, std::string>> libraries;
+
+        for (const auto& [dependency, _]: dependency_frequency) {
+            const std::string versioned_name{ dependency_to_string(dependency) };
+            const std::string library_name{ get_project_information(fs::path("dependencies") / versioned_name).name };
+
+            const auto [entry, is_inserted]{ libraries.try_emplace(dependency.alias, library_name, versioned_name) };
+            const auto& [existing_library_name, existing_versioned_name]{ entry->second };
+
+            if (!is_inserted && existing_library_name != library_name) {
+                throw std::runtime_error("Alias '" + dependency.alias + "' refers to different libraries '" + existing_library_name + "' (as '" + existing_versioned_name + "') and '" + library_name + "' (as '" + versioned_name + "'). Use a different alias for one of them.");
             }
         }
     }
@@ -257,10 +325,23 @@ namespace {
         return resolved_dependencies;
     }
 
-    void remove_unnecessary_dependencies(const SurfaceDependencies& resolved_dependencies, const Projects& locally_stored_dependencies) {
-        for (const auto& project: locally_stored_dependencies) {
-            if (!resolved_dependencies.contains(SurfaceDependency{project.name, project.version})) {
-                workspace::scaffold::remove_dependency(project.name, project.version);
+    void remove_unnecessary_dependencies(const std::map<SurfaceDependency, int, SurfaceDependencyComparator>& dependency_frequency, const LocalDependencies& locally_stored_dependencies) {
+        for (const auto& [identity, _]: locally_stored_dependencies) {
+            if (!dependency_frequency.contains(identity)) {
+                workspace::scaffold::remove_dependency(identity.alias, identity.version);
+            }
+        }
+    }
+
+    void remove_outdated_binaries(const SurfaceDependencies& resolved_dependencies) {
+        for (const auto& dependency: resolved_dependencies) {
+            const fs::path selected_headers{ fs::path("dependencies") / dependency_to_string(dependency) / "headers" };
+            const fs::path linked_headers{ fs::path(".internals/dh_symlinks") / dependency.alias };
+
+            std::error_code error;
+
+            if (!fs::equivalent(selected_headers, linked_headers, error)) {
+                fs::remove_all(fs::path("build/dependencies") / dependency.alias);
             }
         }
     }
@@ -353,7 +434,7 @@ namespace {
         }
     }
 
-    void undo_dependency_resolution(const Projects& locally_stored_dependencies) {
+    void undo_dependency_resolution(const LocalDependencies& locally_stored_dependencies) {
         for (const auto& entry: fs::directory_iterator(fs::path(".internals/tmp"))) {
             if (entry.is_regular_file()) {
                 if (entry.path().filename().string().ends_with(".tar.gz")) {
@@ -366,28 +447,30 @@ namespace {
             }
         }
 
-        const std::vector<fs::path> directories{
-            fs::path(".internals/dh_symlinks"),
-            fs::path("build/dependencies"),
-            fs::path("dependencies")
+        const std::vector<std::pair<fs::path, bool>> directories{
+            { fs::path(".internals/dh_symlinks"), false },
+            { fs::path("build/dependencies"), false },
+            { fs::path("dependencies"), true }
         };
 
-        for (const auto& directory: directories) {
+        for (const auto& [directory, is_named_with_version]: directories) {
             for (const auto& entry: fs::directory_iterator(directory)) {
                 const std::string file_name{ entry.path().filename().string() };
 
                 const bool is_stale_item_present{ std::ranges::any_of(
                     locally_stored_dependencies,
-                    [file_name](const Project& project) {
-                        return file_name == (project.name + "@" + project.version);
+                    [&file_name, is_named_with_version](const auto& locally_stored_dependency) {
+                        const SurfaceDependency& identity{ locally_stored_dependency.first };
+
+                        return file_name == (is_named_with_version ? dependency_to_string(identity) : identity.alias);
                     }
                 )};
             
                 if (!is_stale_item_present) {
-                    if (entry.is_directory()) {
-                        fs::remove_all(entry);
-                    } else if (entry.is_symlink()) {
+                    if (entry.is_symlink()) {
                         fs::remove(entry);
+                    } else if (entry.is_directory()) {
+                        fs::remove_all(entry);
                     }
                 }
             }
@@ -399,16 +482,19 @@ namespace workspace::dependencies_manager {
     void resolve_dependencies(const Project& project) {
         HOST_PROJECT.emplace(project);
 
-        Projects locally_stored_dependencies = list_all_dependencies_available_locally();
+        const LocalDependencies locally_stored_dependencies{ list_all_dependencies_available_locally() };
 
         try {
             std::map<SurfaceDependency, int, SurfaceDependencyComparator> dependency_frequency;
 
             linearise(project.dependencies, dependency_frequency, locally_stored_dependencies);
 
+            ensure_alias_refers_to_single_library(dependency_frequency);
+
             const SurfaceDependencies resolved_dependencies{ resolve_versions(dependency_frequency) };
 
-            remove_unnecessary_dependencies(resolved_dependencies, locally_stored_dependencies);
+            remove_unnecessary_dependencies(dependency_frequency, locally_stored_dependencies);
+            remove_outdated_binaries(resolved_dependencies);
             create_header_symlinks(resolved_dependencies);
 
             const int compiled_dependencies_count{ compile_uncompiled_dependencies(resolved_dependencies) };
